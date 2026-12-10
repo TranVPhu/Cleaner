@@ -35,6 +35,12 @@ Một số mục (File tạm Windows, Windows Update...) cần quyền Administr
 - **Tạo điểm khôi phục** (bỏ giới hạn 1 điểm/24 giờ và kiểm tra điểm mới có thật) và **Khởi động lại Explorer** (một số tinh chỉnh cần).
 - Lưu ý: bản Windows Home không tắt hẳn được telemetry (mức tối thiểu), tinh chỉnh "ứng dụng nền" có thể làm mất thông báo của app Store.
 
+## Tab "WSL & Docker"
+
+- **Phân tích**: liệt kê rác bên trong distro WSL kèm dung lượng: Docker image không container nào dùng, Docker build cache, cache npm / pip / uv của từng người dùng, cache apt, systemd journal. Image đang được container dùng hiện màu xám, không chọn được.
+- Nhấp vào dòng để tick / bỏ tick, rồi **Xoá mục đã chọn** (image xoá theo tên, không `-f`; journal giữ lại 50 MB gần nhất).
+- **Thu gọn ổ ảo** (cần Admin): file `ext4.vhdx` không tự co lại, phải thu gọn thì ổ C: mới trống thêm. WSL sẽ bị tắt (dừng mọi container).
+
 ## Đóng gói thành .exe
 
 ```

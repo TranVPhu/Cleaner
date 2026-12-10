@@ -10,7 +10,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import __version__, engine, memory, optimizer, system
+from . import __version__, engine, memory, optimizer, system, wsl_clean
 from .categories import CATEGORIES
 
 ACCENT = "#1f6feb"
@@ -118,6 +118,10 @@ class App(tk.Tk):
         notebook.add(opt_tab, text="  Tối ưu Windows 11  ")
         self.optimizer_panel = OptimizerPanel(opt_tab, self)
         self.optimizer_panel.pack(fill="both", expand=True)
+        wsl_tab = ttk.Frame(notebook, padding=10)
+        notebook.add(wsl_tab, text="  WSL & Docker  ")
+        self.wsl_panel = WslPanel(wsl_tab, self)
+        self.wsl_panel.pack(fill="both", expand=True)
         notebook.bind("<<NotebookTabChanged>>", lambda e: (
             self.system_panel.refresh() if notebook.index("current") == 1 else
             self.memory_panel.refresh() if notebook.index("current") == 2 else
@@ -209,6 +213,7 @@ class App(tk.Tk):
         self.system_panel.set_busy(busy)
         self.memory_panel.set_busy(busy)
         self.optimizer_panel.set_busy(busy)
+        self.wsl_panel.set_busy(busy)
 
     def run_task(self, label, func, *args, steps=False):
         """Chạy `func(*args)` ở luồng phụ; kết quả (chuỗi) hiện bằng hộp thoại.
@@ -248,6 +253,7 @@ class App(tk.Tk):
         self.system_panel.refresh()
         self.memory_panel.refresh()
         self.optimizer_panel.refresh()
+        self.wsl_panel.refresh()
         if ok:
             if freed > 50 * 2**20:
                 msg += f"\n\nỔ {system.SYSTEM_DRIVE} vừa trống thêm {engine.format_size(freed)}."
@@ -337,6 +343,9 @@ class App(tk.Tk):
         self.progress["value"] = value
         if text:
             self.status.configure(text=text)
+
+    def _on_wsl_scan(self, result):
+        self.wsl_panel.show_scan(result)
 
     def _on_optimizer_status(self, info):
         self.optimizer_panel.show_status(info)
@@ -1145,6 +1154,192 @@ class OptimizerPanel(ttk.Frame):
         if messagebox.askyesno("Explorer", "Khởi động lại Explorer?\n\n"
                                "Thanh tác vụ và cửa sổ thư mục sẽ nhấp nháy vài giây."):
             self.app.run_task("Khởi động lại Explorer", optimizer.restart_explorer)
+
+
+class WslPanel(ttk.Frame):
+    """Tab "WSL & Docker": liệt kê rác trong distro (Docker image không dùng, build cache,
+    cache npm/pip/uv, apt, journal) để người dùng tick chọn rồi xoá; sau đó thu gọn ổ ảo."""
+
+    ON, OFF = "☑", "☐"
+
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        self.items = {}            # iid -> mục
+        self.checked = set()
+        self.buttons = []          # [(button, cần_admin)]
+        self.scanning = False
+        self.rescan = False
+        self.distros = []
+
+        head = ttk.Frame(self)
+        head.pack(fill="x", pady=(0, 8))
+        ttk.Label(head, text="Distro:").pack(side="left")
+        self.distro = tk.StringVar()
+        self.distro_box = ttk.Combobox(head, textvariable=self.distro, state="readonly", width=18)
+        self.distro_box.pack(side="left", padx=(4, 8))
+        self._button(head, "Phân tích", self.scan, admin=False)
+        self.total_label = ttk.Label(head, text="Bấm \"Phân tích\" để liệt kê rác trong WSL.",
+                                     style="Muted.TLabel")
+        self.total_label.pack(side="left", padx=8)
+        self._button(head, "Thu gọn ổ ảo" + ("" if app.admin else " (Admin)"),
+                     self._compact, admin=True, side="right")
+
+        frame = ttk.Frame(self)
+        frame.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(frame, columns=("check", "name", "size", "detail"),
+                                 show="headings", selectmode="browse")
+        for col, text, width, anchor in (("check", "", 34, "center"), ("name", "Mục", 330, "w"),
+                                         ("size", "Dung lượng", 100, "e"),
+                                         ("detail", "Chi tiết", 380, "w")):
+            self.tree.heading(col, text=text)
+            self.tree.column(col, width=width, anchor=anchor, stretch=(col in ("name", "detail")))
+        self.tree.tag_configure("locked", foreground="#888")
+        sb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.bind("<Button-1>", self._on_click)
+        self.tree.bind("<space>", lambda e: self._toggle(self.tree.focus()))
+
+        row = ttk.Frame(self)
+        row.pack(fill="x", pady=(8, 0))
+        ttk.Button(row, text="Chọn tất cả", command=lambda: self._check_all(True)).pack(side="left")
+        ttk.Button(row, text="Bỏ chọn", command=lambda: self._check_all(False)).pack(side="left", padx=4)
+        self.sel_label = ttk.Label(row, style="Muted.TLabel")
+        self.sel_label.pack(side="left", padx=8)
+        self._button(row, "Xoá mục đã chọn", self._clean, admin=False, side="right")
+        ttk.Label(self, text="Mục màu xám là image đang được container dùng - không xoá được. "
+                             "Xoá xong, bấm \"Thu gọn ổ ảo\" thì ổ C: mới trống thêm.",
+                  style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
+
+        self._load_distros()
+        self.set_busy(False)
+
+    def _button(self, parent, text, command, admin, side="left"):
+        button = ttk.Button(parent, text=text, command=command)
+        button.pack(side=side, padx=(0, 6) if side == "left" else (6, 0))
+        self.buttons.append((button, admin))
+        return button
+
+    def set_busy(self, busy):
+        busy = busy or self.scanning
+        for button, needs_admin in self.buttons:
+            disabled = busy or (needs_admin and not self.app.admin) or not self.distros
+            button.configure(state="disabled" if disabled else "normal")
+
+    def _load_distros(self):
+        self.distros = [d for d in system.wsl_distros() if not d["docker"]]
+        names = [d["name"] for d in self.distros]
+        self.distro_box.configure(values=names)
+        if names and self.distro.get() not in names:
+            self.distro.set(names[0])
+        if not names:
+            self.total_label.configure(text="Không tìm thấy distro WSL nào.")
+
+    def _selected_distro(self):
+        return next((d for d in self.distros if d["name"] == self.distro.get()), None)
+
+    # ------------------------------------------------------------ chọn mục
+    def _on_click(self, event):
+        if self.tree.identify_region(event.x, event.y) == "cell":
+            self._toggle(self.tree.identify_row(event.y))
+
+    def _toggle(self, iid):
+        item = self.items.get(iid)
+        if not item or not item["selectable"]:
+            return
+        self.checked.symmetric_difference_update({iid})
+        self.tree.set(iid, "check", self.ON if iid in self.checked else self.OFF)
+        self._update_selection()
+
+    def _check_all(self, value):
+        for iid, item in self.items.items():
+            if item["selectable"]:
+                (self.checked.add if value else self.checked.discard)(iid)
+                self.tree.set(iid, "check", self.ON if value else self.OFF)
+        self._update_selection()
+
+    def _update_selection(self):
+        size = sum(self.items[i]["size"] for i in self.checked)
+        self.sel_label.configure(text=f"Đã chọn {len(self.checked)} mục · {engine.format_size(size)}"
+                                 if self.checked else "Chưa chọn mục nào")
+
+    # ------------------------------------------------------------ quét
+    def refresh(self):
+        """Gọi sau mỗi tác vụ: chỉ quét lại nếu vừa dọn / thu gọn ở tab này."""
+        if self.rescan:
+            self.rescan = False
+            self.scan()
+
+    def scan(self):
+        distro = self.distro.get()
+        if self.scanning or not distro:
+            return
+        self.scanning = True
+        self.set_busy(True)
+        self.total_label.configure(text=f"Đang phân tích {distro}… (có thể khởi động WSL)")
+
+        def work():
+            try:
+                result = wsl_clean.scan(distro)
+            except Exception as e:
+                result = e
+            self.app.queue.put(("wsl_scan", result))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_scan(self, result):
+        self.scanning = False
+        self.set_busy(self.app.busy)
+        self.tree.delete(*self.tree.get_children())
+        self.items, self.checked = {}, set()
+        if isinstance(result, Exception):
+            self.total_label.configure(text=f"Lỗi: {str(result).splitlines()[0][:120]}")
+            self._update_selection()
+            return
+        fmt = engine.format_size
+        for i, item in enumerate(result):
+            iid = str(i)
+            self.items[iid] = item
+            if item["selectable"]:
+                self.checked.add(iid)
+            self.tree.insert("", "end", iid=iid, tags=() if item["selectable"] else ("locked",),
+                             values=(self.ON if item["selectable"] else "", item["name"],
+                                     fmt(item["size"]), item["detail"]))
+        total = sum(it["size"] for it in result if it["selectable"])
+        d = self._selected_distro()
+        vhd = f"  ·  ổ ảo hiện tại {fmt(d['size'])}" if d else ""
+        self.total_label.configure(text=f"Có thể dọn {fmt(total)}{vhd}")
+        self._update_selection()
+
+    # ------------------------------------------------------------ hành động
+    def _clean(self):
+        items = [self.items[i] for i in sorted(self.checked, key=int)]
+        if not items:
+            messagebox.showinfo("WSL & Docker", "Hãy tick chọn ít nhất một mục (nhấp vào dòng).")
+            return
+        fmt = engine.format_size
+        lines = "\n".join(f"  • {it['name']}  ({fmt(it['size'])})" for it in items[:15])
+        if len(items) > 15:
+            lines += f"\n  … và {len(items) - 15} mục khác"
+        if messagebox.askyesno("WSL & Docker",
+                               f"Xoá {len(items)} mục trong {self.distro.get()}?\n\n{lines}\n\n"
+                               "Cache sẽ được tải / tạo lại khi cần.", icon="warning"):
+            self.rescan = True
+            self.app.run_task("Dọn WSL & Docker", wsl_clean.clean, self.distro.get(), items,
+                              steps=True)
+
+    def _compact(self):
+        d = self._selected_distro()
+        if not d:
+            return
+        if messagebox.askyesno(
+                "Thu gọn ổ ảo", f"Thu gọn ổ ảo của {d['name']} ({engine.format_size(d['size'])})?\n\n"
+                "WSL sẽ bị TẮT: mọi container Docker và cửa sổ Linux đang chạy sẽ dừng "
+                "(khởi động lại sau đó). Có thể mất vài phút.", icon="warning"):
+            self.rescan = True
+            self.app.run_task("Thu gọn ổ ảo WSL", system.wsl_compact, d)
 
 
 def run():
