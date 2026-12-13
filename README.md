@@ -21,7 +21,7 @@ Gồm cả phần Windows 11 bên dưới, trong cùng một trang cuộn.
 - **pagefile.sys**: đặt cố định N GB hoặc để Windows tự quản lý (cần khởi động lại).
 - **WSL**: thu gọn file `ext4.vhdx` (apt clean + fstrim + `diskpart compact vdisk`) hoặc chuyển distro sang ổ khác (`wsl --manage --move`).
 - **Giới hạn RAM WSL** (Ubuntu + Docker): ghi `memory=` vào `%USERPROFILE%\.wslconfig`, áp dụng bằng `wsl --shutdown`.
-- **Gập máy & chế độ ngủ**: chọn hành động khi gập máy, ngắt mạng khi ngủ, chặn chuột đánh thức, tạo báo cáo `powercfg /sleepstudy`.
+- **Gập máy & chế độ ngủ**: chọn hành động khi gập máy, ngắt mạng khi ngủ, chặn chuột đánh thức, tạo báo cáo `powercfg /sleepstudy`. Nút nền xanh lá là chế độ đang bật.
 - **WinSxS**: *Phân tích* (`DISM /AnalyzeComponentStore` — dung lượng thực, lần dọn gần nhất; kết quả lưu ở `%LOCALAPPDATA%\Phu_Don_Rac\winsxs.json`) và *Dọn* (`DISM /Online /Cleanup-Image /StartComponentCleanup`).
 
 ## Tab "RAM & Khởi động"
@@ -34,7 +34,7 @@ Gồm cả phần Windows 11 bên dưới, trong cùng một trang cuộn.
 
 Màu trạng thái: xanh lá = đã tối ưu / đã tắt / đã gỡ, cam = chưa, xám = không có trên máy.
 
-- **Tinh chỉnh**: ứng dụng nền, Widgets, telemetry, hiệu ứng trong suốt, Bing trong Start, quảng cáo/gợi ý, Game Bar. Ghi registry trực tiếp; mỗi mục có giá trị khôi phục riêng và hiển thị trạng thái hiện tại (✔ đã áp dụng / chưa áp dụng).
+- **Tinh chỉnh**: ứng dụng nền, Widgets, telemetry, hiệu ứng trong suốt, Bing trong Start, quảng cáo/gợi ý, Game Bar. Ghi registry trực tiếp; mỗi mục có giá trị khôi phục riêng và hiển thị trạng thái hiện tại (✔ đã áp dụng / chưa áp dụng). Nếu Windows chặn ghi chính sách tắt Widgets thì app gỡ gói *Windows Web Experience Pack*; *Khôi phục* sẽ mở Microsoft Store để cài lại.
 - **Dịch vụ ít dùng**: tắt (Disabled) / khôi phục đúng kiểu khởi động mặc định của Windows (`sc.exe config`).
 - **Gỡ ứng dụng cài sẵn**: chỉ gỡ ứng dụng có trên máy, kiểm tra lại sau khi gỡ; ứng dụng không có trên máy bị làm mờ.
 - **Tạo điểm khôi phục** (bỏ giới hạn 1 điểm/24 giờ và kiểm tra điểm mới có thật) và **Khởi động lại Explorer** (một số tinh chỉnh cần).

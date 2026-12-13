@@ -5,6 +5,7 @@ Các hàm `apply` / `revert` / `remove_apps` / `create_restore_point` trả về
 (kèm danh sách lỗi nếu có); `status()` đọc trạng thái hiện tại để giao diện hiển thị.
 """
 
+import os
 import subprocess
 import time
 import winreg
@@ -21,7 +22,9 @@ HKCU, HKLM = winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE
 # optional: bị chặn thì bỏ qua (vd. UCPD bảo vệ một số khoá của Explorer)
 Reg = namedtuple("Reg", "hive path name kind applied default optional", defaults=(False,))
 # shell: cần khởi động lại Explorer mới thấy hiệu lực
-Tweak = namedtuple("Tweak", "id label default regs services shell", defaults=((), False))
+# package: gói UWP phải gỡ nếu Windows chặn ghi registry; khôi phục = cài lại từ Store (store_id)
+Tweak = namedtuple("Tweak", "id label default regs services shell package store_id",
+                   defaults=((), False, None, None))
 # start: kiểu khởi động mặc định của Windows (auto | delayed-auto | demand)
 Service = namedtuple("Service", "name label default start")
 
@@ -39,7 +42,8 @@ TWEAKS = [
         Reg(HKLM, _APPPRIV, "LetAppsRunInBackground", _DWORD, 2, None))),
     Tweak("widgets", "Tắt Widgets & Bảng tin (giảm RAM từ Edge WebView2)", True, (
         Reg(HKLM, r"SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests", _DWORD, 0, None),
-        Reg(HKCU, _ADV, "TaskbarDa", _DWORD, 0, 1, True)), shell=True),
+        Reg(HKCU, _ADV, "TaskbarDa", _DWORD, 0, 1, True)), shell=True,
+        package="MicrosoftWindows.Client.WebExperience", store_id="9MSSGKG348SP"),
     Tweak("telemetry", "Giảm telemetry xuống mức tối thiểu & tắt dịch vụ DiagTrack "
                        "(bản Home không tắt hẳn được)", True, (
         Reg(HKLM, r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
@@ -185,22 +189,37 @@ def _is_installed(pkg, installed):
     return any(pkg in name for name in installed)
 
 
+def _remove_package(pkg):
+    """Gỡ một gói cho mọi tài khoản. Lỗi bị bỏ qua: người gọi tự kiểm tra lại."""
+    try:
+        _powershell(
+            f'Get-AppxPackage -AllUsers "*{pkg}*" | Remove-AppxPackage -AllUsers '
+            f'-ErrorAction SilentlyContinue; '
+            f'Get-AppxProvisionedPackage -Online | Where-Object {{$_.DisplayName -like "*{pkg}*"}} | '
+            f'Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null',
+            timeout=600)
+    except RuntimeError:
+        pass
+
+
 # ---------------------------------------------------------------- trạng thái
 
 def status():
     """{'tweaks': {id: đã áp dụng?}, 'services': {tên: kiểu khởi động | None},
     'apps': {gói: đang cài?} hoặc None nếu đọc lỗi}."""
-    tweaks = {}
-    for t in TWEAKS:
-        ok = all(_read(r) == r.applied for r in t.regs if not r.optional)
-        ok = ok and all(_service_start(n) in (None, "disabled") for n, _ in t.services)
-        tweaks[t.id] = ok
-    services = {s.name: _service_start(s.name) for s in SERVICES}
     try:
         installed = installed_apps()
         apps = {pkg: _is_installed(pkg, installed) for pkg, _, _ in APPS}
     except RuntimeError:
-        apps = None
+        installed = apps = None
+    tweaks = {}
+    for t in TWEAKS:
+        ok = all(_read(r) == r.applied for r in t.regs if not r.optional)
+        ok = ok and all(_service_start(n) in (None, "disabled") for n, _ in t.services)
+        if t.package and installed is not None:
+            ok = ok or not _is_installed(t.package, installed)
+        tweaks[t.id] = ok
+    services = {s.name: _service_start(s.name) for s in SERVICES}
     return {"tweaks": tweaks, "services": services, "apps": apps}
 
 
@@ -215,24 +234,41 @@ def _summary(text, errors, notes=()):
 
 
 def _set_tweak(tweak, apply):
-    """Áp dụng / khôi phục một tinh chỉnh. Trả về (lỗi hoặc None, ghi chú hoặc None)."""
-    note = None
+    """Áp dụng / khôi phục một tinh chỉnh. Trả về (lỗi hoặc None, danh sách ghi chú)."""
+    notes = []
     try:
         for r in tweak.regs:
+            value = r.applied if apply else r.default
+            if _read(r) == value:
+                continue
             try:
-                _write(r, r.applied if apply else r.default)
+                _write(r, value)
             except OSError as e:
-                if not r.optional:
-                    why = ("bị từ chối - cần quyền Admin" if isinstance(e, PermissionError)
-                           else (e.strerror or str(e)))
-                    raise RuntimeError(f"{r.name}: {why}") from e
-                note = f"Windows bảo vệ khoá '{r.name}' nên bỏ qua (không ảnh hưởng kết quả chính)."
+                if r.optional:
+                    notes.append(f"Windows bảo vệ khoá '{r.name}' nên bỏ qua "
+                                 "(không ảnh hưởng kết quả chính).")
+                    continue
+                denied = isinstance(e, PermissionError)
+                if denied and apply and tweak.package and is_admin():
+                    _remove_package(tweak.package)
+                    if _is_installed(tweak.package, installed_apps()):
+                        raise RuntimeError("Windows chặn ghi chính sách và không gỡ được gói "
+                                           f"{tweak.package}") from e
+                    notes.append("Windows chặn ghi chính sách tắt Widgets nên đã gỡ gói "
+                                 "Windows Web Experience Pack.")
+                    continue
+                why = "bị từ chối - cần quyền Admin" if denied else (e.strerror or str(e))
+                raise RuntimeError(f"{r.name}: {why}") from e
         for name, default in tweak.services:
             if _service_start(name) is not None:
                 _service_set(name, "disabled" if apply else default)
-    except RuntimeError as e:
-        return f"{tweak.label.split(' (')[0]}: {str(e).splitlines()[0]}", note
-    return None, note
+        if not apply and tweak.package and not _is_installed(tweak.package, installed_apps()):
+            os.startfile(f"ms-windows-store://pdp/?ProductId={tweak.store_id}")
+            notes.append("Đã mở Microsoft Store: bấm Cài đặt \"Windows Web Experience Pack\" "
+                         "để có lại Widgets.")
+    except (RuntimeError, OSError) as e:
+        return f"{tweak.label.split(' (')[0]}: {str(e).splitlines()[0]}", notes
+    return None, notes
 
 
 class _Steps:
@@ -273,13 +309,12 @@ def apply(tweak_ids, service_names, progress=None) -> str:
     step = _Steps(len(tweak_ids) + len(service_names), progress)
     for tid in tweak_ids:
         step(_TWEAKS[tid].label.split(" (")[0].split(" - ")[0])
-        err, note = _set_tweak(_TWEAKS[tid], True)
+        err, extra = _set_tweak(_TWEAKS[tid], True)
         if err:
             errors.append(err)
         else:
             t += 1
-        if note and note not in notes:
-            notes.append(note)
+        notes += [n for n in extra if n not in notes]
     for name in service_names:
         step(name)
         try:
@@ -297,13 +332,12 @@ def revert(tweak_ids, service_names, progress=None) -> str:
     step = _Steps(len(tweak_ids) + len(service_names), progress)
     for tid in tweak_ids:
         step(_TWEAKS[tid].label.split(" (")[0].split(" - ")[0])
-        err, note = _set_tweak(_TWEAKS[tid], False)
+        err, extra = _set_tweak(_TWEAKS[tid], False)
         if err:
             errors.append(err)
         else:
             t += 1
-        if note and note not in notes:
-            notes.append(note)
+        notes += [n for n in extra if n not in notes]
     for name in service_names:
         step(name)
         try:
@@ -325,15 +359,7 @@ def remove_apps(packages, progress=None) -> str:
     step = _Steps(len(todo), progress)
     for p in todo:
         step(p)
-        try:
-            _powershell(
-                f'Get-AppxPackage -AllUsers "*{p}*" | Remove-AppxPackage -AllUsers '
-                f'-ErrorAction SilentlyContinue; '
-                f'Get-AppxProvisionedPackage -Online | Where-Object {{$_.DisplayName -like "*{p}*"}} | '
-                f'Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null',
-                timeout=600)
-        except RuntimeError:
-            pass                # kiểm tra lại ở dưới
+        _remove_package(p)      # kiểm tra lại ở dưới
     after = installed_apps() if todo else before
     failed = [p for p in todo if _is_installed(p, after)]
     text = f"Đã gỡ {len(todo) - len(failed)}/{len(todo)} ứng dụng."
