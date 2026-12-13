@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import winreg
 
@@ -31,6 +32,31 @@ def _run(args, encoding="oem", env=None, timeout=None):
     out = (p.stdout + p.stderr).decode(encoding, errors="replace").replace("\x00", "").strip()
     if p.returncode != 0:
         raise RuntimeError(out or f"{args[0]} lỗi (mã {p.returncode})")
+    return out
+
+
+def _run_percent(args, on_percent, timeout=7200):
+    """Như `_run` nhưng đọc dần đầu ra và gọi `on_percent(0..100)` theo thanh tiến trình của DISM."""
+    try:
+        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             creationflags=_NO_WINDOW)
+    except OSError as e:
+        raise RuntimeError(f"Không chạy được {args[0]}: {e}") from e
+    killer = threading.Timer(timeout, p.kill)
+    killer.start()
+    data = bytearray()
+    try:
+        while chunk := p.stdout.read1(4096):
+            data += chunk
+            found = re.findall(rb"(\d{1,3}(?:[.,]\d+)?)%", bytes(data[-200:]))
+            if found and on_percent:
+                on_percent(min(float(found[-1].replace(b",", b".")), 100.0))
+        p.wait()
+    finally:
+        killer.cancel()
+    out = data.decode("oem", errors="replace").replace("\x00", "").strip()
+    if p.returncode != 0:
+        raise RuntimeError(out[-1500:] or f"{args[0]} lỗi (mã {p.returncode})")
     return out
 
 
@@ -295,10 +321,11 @@ def winsxs_info():
         return None
 
 
-def winsxs_analyze() -> str:
+def winsxs_analyze(progress=None) -> str:
     """DISM /AnalyzeComponentStore (cần Admin, mất 1-5 phút); lưu kết quả để hiển thị."""
-    out = _run(["dism.exe", "/English", "/Online", "/Cleanup-Image", "/AnalyzeComponentStore"],
-               timeout=3600)
+    out = _run_percent(["dism.exe", "/English", "/Online", "/Cleanup-Image", "/AnalyzeComponentStore"],
+                       progress and (lambda pct: progress(pct, 100, "DISM đang phân tích")),
+                       timeout=3600)
     info = {"checked": time.time()}
     for line in out.splitlines():
         key, sep, value = line.partition(":")
@@ -334,12 +361,15 @@ def format_date(value) -> str:
         return value or "Chưa rõ"
 
 
-def winsxs_cleanup() -> str:
+def winsxs_cleanup(progress=None) -> str:
     before = (winsxs_info() or {}).get("actual")
-    _run(["dism.exe", "/Online", "/Cleanup-Image", "/StartComponentCleanup"], timeout=7200)
+    # dọn chiếm 0-85%, phân tích lại 85-100%
+    _run_percent(["dism.exe", "/English", "/Online", "/Cleanup-Image", "/StartComponentCleanup"],
+                 progress and (lambda pct: progress(pct * 0.85, 100, "DISM đang dọn")))
     msg = "Đã dọn WinSxS (Component Store)."
     try:
-        winsxs_analyze()
+        winsxs_analyze(progress and (
+            lambda done, total, _: progress(85 + done * 0.15, total, "đang đo lại dung lượng")))
     except RuntimeError:
         return msg
     after = winsxs_info()["actual"]

@@ -10,10 +10,12 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import __version__, engine, memory, optimizer, system, wsl_clean
+from . import __version__, engine, memory, optimizer, power, system, wsl_clean
 from .categories import CATEGORIES
 
 ACCENT = "#1f6feb"
+# màu trạng thái: đã tối ưu / chưa tối ưu / không áp dụng
+STATUS_COLORS = {"Good": "#1a7f37", "Warn": "#c2410c", "Na": "#888888"}
 
 
 class App(tk.Tk):
@@ -40,17 +42,12 @@ class App(tk.Tk):
         self.after(100, self._poll)
 
     def _fit_window(self):
-        """Cao vừa đủ để tab "Tối ưu hệ thống" không phải cuộn (không vượt quá màn hình)."""
+        """Kích thước vừa phải, luôn nằm gọn trong màn hình (các trang dài thì cuộn)."""
         self.update_idletasks()
-        scroll = self.system_panel.scroll
-        extra = max(scroll.inner.winfo_reqheight() - scroll.canvas.winfo_reqheight(), 0)
-        width = max(1040, self.winfo_reqwidth())
-        height = max(700, self.winfo_reqheight() + extra + 8)
-        width = min(width, self.winfo_screenwidth() - 40)
-        height = min(height, self.winfo_screenheight() - 80)     # chừa thanh taskbar
-        x = max((self.winfo_screenwidth() - width) // 2, 0)
-        y = max((self.winfo_screenheight() - 80 - height) // 2, 0)
-        self.geometry(f"{width}x{height}+{x}+{y}")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        width = min(max(1040, self.winfo_reqwidth()), sw - 40)
+        height = min(max(700, self.winfo_reqheight()), sh - 120)   # chừa thanh tiêu đề + taskbar
+        self.geometry(f"{width}x{height}+{max((sw - width) // 2, 0)}+{max((sh - 120 - height) // 2, 0)}")
 
     def report_callback_exception(self, exc, val, tb):
         """Lỗi trong callback Tk: ghi log và báo, thay vì in ra console vô hình."""
@@ -73,6 +70,9 @@ class App(tk.Tk):
         style.configure("Muted.TLabel", foreground="#666")
         style.configure("Value.TLabel", font=("Segoe UI Semibold", 11))
         style.configure("Treeview", rowheight=26)
+        for name, color in STATUS_COLORS.items():
+            style.configure(f"{name}.TCheckbutton", foreground=color)
+            style.map(f"{name}.TCheckbutton", foreground=[("disabled", color)])
         style.configure("Accent.TButton", font=("Segoe UI Semibold", 10), padding=(16, 6))
 
     def _build(self):
@@ -114,18 +114,17 @@ class App(tk.Tk):
         notebook.add(memory_tab, text="  RAM & Khởi động  ")
         self.memory_panel = MemoryPanel(memory_tab, self)
         self.memory_panel.pack(fill="both", expand=True)
-        opt_tab = ttk.Frame(notebook, padding=10)
-        notebook.add(opt_tab, text="  Tối ưu Windows 11  ")
-        self.optimizer_panel = OptimizerPanel(opt_tab, self)
-        self.optimizer_panel.pack(fill="both", expand=True)
+        self.optimizer_panel = OptimizerPanel(self.system_panel.scroll.inner, self,
+                                              head=self.system_panel.head)
+        self.optimizer_panel.pack(fill="x", padx=(0, 10))
         wsl_tab = ttk.Frame(notebook, padding=10)
         notebook.add(wsl_tab, text="  WSL & Docker  ")
         self.wsl_panel = WslPanel(wsl_tab, self)
         self.wsl_panel.pack(fill="both", expand=True)
         notebook.bind("<<NotebookTabChanged>>", lambda e: (
-            self.system_panel.refresh() if notebook.index("current") == 1 else
-            self.memory_panel.refresh() if notebook.index("current") == 2 else
-            self.optimizer_panel.refresh() if notebook.index("current") == 3 else None))
+            (self.system_panel.refresh(), self.optimizer_panel.refresh())
+            if notebook.index("current") == 1 else
+            self.memory_panel.refresh() if notebook.index("current") == 2 else None))
 
         # Cột trái: danh sách hạng mục (cuộn được)
         left_outer = ttk.Frame(body)
@@ -517,12 +516,16 @@ class SystemPanel(ttk.Frame):
             ttk.Label(head, text="Phần lớn thao tác ở đây cần quyền Admin - "
                                  "bấm \"Chạy với quyền Admin\" ở góc trên.",
                       foreground="#b35900").pack(side="left")
-        ttk.Button(head, text="Làm mới", command=self.refresh).pack(side="right")
+        self.head = head
+        ttk.Button(head, text="Làm mới",
+                   command=lambda: (self.refresh(), app.optimizer_panel.refresh())
+                   ).pack(side="right", padx=(6, 0))
 
         # Cuộn được: màn hình nhỏ / tỉ lệ phóng to cao vẫn thấy đủ các mục
         self.scroll = _Scrollable(self, fill_width=True)
         self.scroll.pack(fill="both", expand=True)
-        cols = self.scroll.inner
+        cols = ttk.Frame(self.scroll.inner)
+        cols.pack(fill="x")
         left = ttk.Frame(cols)
         left.pack(side="left", fill="both", expand=True, padx=(0, 6))
         right = ttk.Frame(cols)
@@ -603,6 +606,35 @@ class SystemPanel(ttk.Frame):
         self._button(row, "Phân tích", self._winsxs_analyze, admin=True)
         self._button(row, "Dọn WinSxS", self._winsxs, admin=True)
 
+        # --- Gập máy & ngủ
+        card = self._card(right, "Gập máy & chế độ ngủ")
+        self.lid_label = ttk.Label(card, style="Value.TLabel", wraplength=440, justify="left")
+        self.lid_label.pack(anchor="w")
+        self._desc(card, "Máy dùng Modern Standby: gập lại chỉ tắt màn hình, mạng và một số "
+                         "tiến trình (WSL, Docker) vẫn chạy nên quạt / đèn có thể còn hoạt động. "
+                         "Ngủ đông là chắc chắn nhất (cần bấm \"Bật đầy đủ\" ở mục Ngủ đông).")
+        row = ttk.Frame(card)
+        row.pack(anchor="w")
+        ttk.Label(row, text="Khi gập máy: ").pack(side="left")
+        self.lid_choice = ttk.Combobox(row, state="readonly", width=22,
+                                       values=list(power.LID_ACTIONS.values()))
+        self.lid_choice.pack(side="left", padx=(0, 6))
+        self._button(row, "Đặt", self._lid, admin=True)
+        row = ttk.Frame(card)
+        row.pack(anchor="w", pady=(6, 0))
+        self._button(row, "Ngắt mạng khi ngủ", lambda: self.app.run_task(
+            "Mạng khi ngủ", power.set_standby_network, False), admin=True)
+        self._button(row, "Khôi phục mạng", lambda: self.app.run_task(
+            "Mạng khi ngủ", power.set_standby_network, True), admin=True)
+        row = ttk.Frame(card)
+        row.pack(anchor="w", pady=(6, 0))
+        self._button(row, "Chặn chuột đánh thức", lambda: self.app.run_task(
+            "Chuột đánh thức", power.set_mouse_wake, False), admin=True)
+        self._button(row, "Cho phép lại", lambda: self.app.run_task(
+            "Chuột đánh thức", power.set_mouse_wake, True), admin=True)
+        self._button(row, "Báo cáo giấc ngủ", lambda: self.app.run_task(
+            "Báo cáo giấc ngủ", power.sleep_study), admin=True)
+
         self.set_busy(False)
         self.refresh()
 
@@ -664,6 +696,8 @@ class SystemPanel(ttk.Frame):
             self.sxs_detail.configure(text="Bấm \"Phân tích\" (cần Admin, mất 1-5 phút) để xem "
                                            "dung lượng thực và lần dọn gần nhất.")
 
+        self._refresh_power()
+
         self.distros = system.wsl_distros()
         self.wsl_tree.delete(*self.wsl_tree.get_children())
         for i, d in enumerate(self.distros):
@@ -674,7 +708,31 @@ class SystemPanel(ttk.Frame):
         if first:
             self.wsl_tree.selection_set(first)
 
+    def _refresh_power(self):
+        info = power.info()
+        parts = []
+        if info["lid"]:
+            ac, dc = info["lid"]
+            parts.append(f"Gập máy: sạc = {power.LID_ACTIONS.get(ac, ac)}, "
+                         f"pin = {power.LID_ACTIONS.get(dc, dc)}")
+            self.lid_choice.set(power.LID_ACTIONS.get(ac, ""))
+        if info["network"]:
+            parts.append("Mạng khi ngủ: " + ("đã ngắt" if info["network"] == (0, 0) else "đang bật"))
+        if info["mouse_wake"] is not None:
+            parts.append("Chuột đánh thức máy: " + ("có" if info["mouse_wake"] else "không"))
+        self.lid_label.configure(text="\n".join(parts) or "Không đọc được thiết lập nguồn.")
+
     # ------------------------------------------------------------ hành động
+    def _lid(self):
+        action = next((k for k, v in power.LID_ACTIONS.items() if v == self.lid_choice.get()), None)
+        if action is None:
+            return
+        if action == 2 and system.hibernation_info()["mode"] != "full":
+            messagebox.showinfo("Gập máy", "Ngủ đông đang chưa bật đầy đủ.\n"
+                                "Bấm \"Bật đầy đủ\" ở mục Ngủ đông trước (tốn thêm dung lượng ổ C:).")
+            return
+        self.app.run_task("Gập máy", power.set_lid_action, action)
+
     def _hibernate(self, mode):
         question = {
             "reduced": "Rút gọn hiberfil.sys?\n\nVẫn giữ Fast Startup nhưng không còn chế độ Hibernate.",
@@ -723,12 +781,12 @@ class SystemPanel(ttk.Frame):
             self.app.run_task("Tắt WSL", system.wsl_shutdown)
 
     def _winsxs_analyze(self):
-        self.app.run_task("Phân tích WinSxS", system.winsxs_analyze)
+        self.app.run_task("Phân tích WinSxS", system.winsxs_analyze, steps=True)
 
     def _winsxs(self):
         if messagebox.askyesno("WinSxS", "Chạy DISM để dọn WinSxS?\n\n"
                                "Có thể mất 5-15 phút, đừng tắt máy trong lúc chạy."):
-            self.app.run_task("Dọn WinSxS", system.winsxs_cleanup)
+            self.app.run_task("Dọn WinSxS", system.winsxs_cleanup, steps=True)
 
     def _selected_distro(self):
         sel = self.wsl_tree.selection()
@@ -981,9 +1039,10 @@ class MemoryPanel(ttk.Frame):
 
 
 class OptimizerPanel(ttk.Frame):
-    """Tab "Tối ưu Windows 11": tinh chỉnh registry, dịch vụ nền, gỡ ứng dụng cài sẵn."""
+    """Phần Windows 11 của tab "Tối ưu hệ thống": tinh chỉnh registry, dịch vụ, ứng dụng cài sẵn.
+    Nút chung (điểm khôi phục, Explorer) đặt vào thanh `head` của tab."""
 
-    def __init__(self, parent, app):
+    def __init__(self, parent, app, head):
         super().__init__(parent)
         self.app = app
         self.tweak_vars, self.app_vars, self.service_vars = {}, {}, {}
@@ -991,51 +1050,48 @@ class OptimizerPanel(ttk.Frame):
         self.buttons = []          # [(button, cần_admin)]
         self.loading = False
 
-        head = ttk.Frame(self)
-        head.pack(fill="x", pady=(0, 8))
-        if not app.admin:
-            ttk.Label(head, text="Cần quyền Admin - bấm \"Chạy với quyền Admin\" ở góc trên.",
-                      foreground="#b35900").pack(side="left")
-        self._button(head, "Làm mới", self.refresh, admin=False, side="right")
+        ttk.Separator(self).pack(fill="x", pady=(4, 8))
+        title = ttk.Frame(self)
+        title.pack(fill="x", pady=(0, 8))
+        ttk.Label(title, text="Windows 11", style="Title.TLabel").pack(side="left")
+        for style, text in (("Good", "● đã tối ưu / đã tắt / đã gỡ"), ("Warn", "● chưa tối ưu"),
+                            ("Na", "● dịch vụ không có trên máy")):
+            ttk.Label(title, text=text, foreground=STATUS_COLORS[style]).pack(side="left", padx=(14, 0))
         self._button(head, "Khởi động lại Explorer", self._restart_explorer, admin=False, side="right")
         self._button(head, "Tạo điểm khôi phục", self._restore_point, admin=True, side="right")
 
-        cols = ttk.Frame(self)
-        cols.pack(fill="both", expand=True)
-        left = ttk.Frame(cols)
-        left.pack(side="left", fill="both", expand=True, padx=(0, 6))
-        right = ttk.Frame(cols)
-        right.pack(side="left", fill="both", expand=True, padx=(6, 0))
-
-        card = ttk.LabelFrame(left, text="Tinh chỉnh hệ thống", padding=10)
+        card = ttk.LabelFrame(self, text="Tinh chỉnh hệ thống", padding=10)
         card.pack(fill="x", pady=(0, 10))
         for t in optimizer.TWEAKS:
             self._check(card, "tweak", self.tweak_vars, t.id, t.label, t.default)
 
-        card = ttk.LabelFrame(left, text="Tắt dịch vụ ít dùng", padding=10)
+        card = ttk.LabelFrame(self, text="Tắt dịch vụ ít dùng", padding=10)
         card.pack(fill="x", pady=(0, 10))
         for s in optimizer.SERVICES:
             self._check(card, "service", self.service_vars, s.name, s.label, s.default)
 
-        row = ttk.Frame(left)
+        row = ttk.Frame(self)
         row.pack(fill="x")
         self._button(row, "Áp dụng mục đã chọn", self._apply, admin=True)
         self._button(row, "Khôi phục mục đã chọn về mặc định", self._revert, admin=True)
-        ttk.Label(left, text="Hai nút trên áp dụng cho cả tinh chỉnh và dịch vụ đang được tick.",
-                  style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
+        ttk.Label(self, text="Hai nút trên áp dụng cho cả tinh chỉnh và dịch vụ đang được tick.",
+                  style="Muted.TLabel").pack(anchor="w", pady=(6, 10))
 
-        card = ttk.LabelFrame(right, text="Gỡ ứng dụng cài sẵn", padding=10)
-        card.pack(fill="both", expand=True)
+        card = ttk.LabelFrame(self, text="Gỡ ứng dụng cài sẵn", padding=10)
+        card.pack(fill="x")
         row = ttk.Frame(card)
         row.pack(fill="x", pady=(0, 4))
         ttk.Button(row, text="Chọn tất cả",
                    command=lambda: self._toggle("app", True)).pack(side="left")
         ttk.Button(row, text="Bỏ chọn",
                    command=lambda: self._toggle("app", False)).pack(side="left", padx=4)
-        scroll = _Scrollable(card, fill_width=True)
-        scroll.pack(fill="both", expand=True)
-        for pkg, label, default in optimizer.APPS:
-            self._check(scroll.inner, "app", self.app_vars, pkg, label, default)
+        grid = ttk.Frame(card)
+        grid.pack(fill="x")
+        grid.columnconfigure((0, 1), weight=1, uniform="app")
+        rows = (len(optimizer.APPS) + 1) // 2
+        for i, (pkg, label, default) in enumerate(optimizer.APPS):
+            cb = self._check(grid, "app", self.app_vars, pkg, label, default, pack=False)
+            cb.grid(row=i % rows, column=i // rows, sticky="w", pady=2)
         row = ttk.Frame(card)
         row.pack(fill="x", pady=(8, 0))
         self._button(row, "Gỡ ứng dụng đã chọn", self._remove_apps, admin=True)
@@ -1048,11 +1104,13 @@ class OptimizerPanel(ttk.Frame):
         self.buttons.append((button, admin))
         return button
 
-    def _check(self, parent, group, store, key, label, default):
+    def _check(self, parent, group, store, key, label, default, pack=True):
         store[key] = tk.BooleanVar(value=default)
         cb = ttk.Checkbutton(parent, text=label, variable=store[key])
-        cb.pack(anchor="w", pady=2)
+        if pack:
+            cb.pack(anchor="w", pady=2)
         self.widgets[(group, key)] = (cb, label, default)
+        return cb
 
     def _vars(self, group):
         return {"tweak": self.tweak_vars, "service": self.service_vars, "app": self.app_vars}[group]
@@ -1090,30 +1148,33 @@ class OptimizerPanel(ttk.Frame):
         if not info:
             return
         for tid, applied in info["tweaks"].items():
-            self._label("tweak", tid, "✔ đã áp dụng" if applied else "chưa áp dụng")
+            self._label("tweak", tid, "✔ đã áp dụng" if applied else "chưa áp dụng",
+                        "Good" if applied else "Warn")
         names = {"disabled": "đang tắt", "auto": "đang bật (Tự động)",
                  "delayed-auto": "đang bật (Tự động, trễ)", "demand": "đang bật (Thủ công)"}
         for name, start in info["services"].items():
             if start is None:
-                self._absent("service", name)
+                self._absent("service", name, "Na")
             else:
-                self._label("service", name, names[start])
+                self._label("service", name, names[start],
+                            "Good" if start == "disabled" else "Warn")
         for pkg, present in (info["apps"] or {}).items():
             if present:
-                self._label("app", pkg, "đã cài")
+                self._label("app", pkg, "đã cài", "Warn")
             else:
-                self._absent("app", pkg)
+                self._absent("app", pkg, "Good")
 
-    def _label(self, group, key, status):
+    def _label(self, group, key, status, color):
         cb, label, default = self.widgets[(group, key)]
         if str(cb.cget("state")) == "disabled":          # trước đó bị làm mờ vì không có trên máy
             cb.configure(state="normal")
             self._vars(group)[key].set(default)
-        cb.configure(text=f"{label}  —  {status}")
+        cb.configure(text=f"{label}  —  {status}", style=f"{color}.TCheckbutton")
 
-    def _absent(self, group, key):
+    def _absent(self, group, key, color):
         cb, label, _ = self.widgets[(group, key)]
-        cb.configure(text=f"{label}  —  không có trên máy", state="disabled")
+        cb.configure(text=f"{label}  —  không có trên máy", state="disabled",
+                     style=f"{color}.TCheckbutton")
         self._vars(group)[key].set(False)
 
     # ------------------------------------------------------------ hành động

@@ -15,10 +15,13 @@ Một số mục (File tạm Windows, Windows Update...) cần quyền Administr
 
 ## Tab "Tối ưu hệ thống"
 
+Gồm cả phần Windows 11 bên dưới, trong cùng một trang cuộn.
+
 - **hiberfil.sys**: rút gọn (giữ Fast Startup) / tắt hẳn / bật đầy đủ (`powercfg /h`).
 - **pagefile.sys**: đặt cố định N GB hoặc để Windows tự quản lý (cần khởi động lại).
 - **WSL**: thu gọn file `ext4.vhdx` (apt clean + fstrim + `diskpart compact vdisk`) hoặc chuyển distro sang ổ khác (`wsl --manage --move`).
 - **Giới hạn RAM WSL** (Ubuntu + Docker): ghi `memory=` vào `%USERPROFILE%\.wslconfig`, áp dụng bằng `wsl --shutdown`.
+- **Gập máy & chế độ ngủ**: chọn hành động khi gập máy, ngắt mạng khi ngủ, chặn chuột đánh thức, tạo báo cáo `powercfg /sleepstudy`.
 - **WinSxS**: *Phân tích* (`DISM /AnalyzeComponentStore` — dung lượng thực, lần dọn gần nhất; kết quả lưu ở `%LOCALAPPDATA%\Phu_Don_Rac\winsxs.json`) và *Dọn* (`DISM /Online /Cleanup-Image /StartComponentCleanup`).
 
 ## Tab "RAM & Khởi động"
@@ -27,7 +30,9 @@ Một số mục (File tạm Windows, Windows Update...) cần quyền Administr
 - **Ứng dụng đang chạy**: gộp theo tên, sắp theo RAM; chọn và *Đóng ứng dụng đã chọn* (buộc tắt cả tiến trình con). Tiến trình của Windows / bị bảo vệ không cho đóng.
 - **Khởi động cùng Windows**: bật/tắt giống tab Startup apps của Task Manager (ghi `StartupApproved`, không xoá mục gốc). Mục "Mọi người dùng" cần Admin.
 
-## Tab "Tối ưu Windows 11"
+### Phần Windows 11 (trong tab "Tối ưu hệ thống")
+
+Màu trạng thái: xanh lá = đã tối ưu / đã tắt / đã gỡ, cam = chưa, xám = không có trên máy.
 
 - **Tinh chỉnh**: ứng dụng nền, Widgets, telemetry, hiệu ứng trong suốt, Bing trong Start, quảng cáo/gợi ý, Game Bar. Ghi registry trực tiếp; mỗi mục có giá trị khôi phục riêng và hiển thị trạng thái hiện tại (✔ đã áp dụng / chưa áp dụng).
 - **Dịch vụ ít dùng**: tắt (Disabled) / khôi phục đúng kiểu khởi động mặc định của Windows (`sc.exe config`).

@@ -68,7 +68,7 @@ APPS = [
     ("Clipchamp.Clipchamp", "Microsoft Clipchamp (sửa video)", True),
     ("Microsoft.BingNews", "Microsoft News (Tin tức)", True),
     ("Microsoft.BingWeather", "Microsoft Weather (Thời tiết)", True),
-    ("Microsoft.BingSearch", "Bing Search (tìm kiếm web trong Windows Search)", True),
+    ("Microsoft.BingSearch", "Bing Search (tìm web trong Search)", True),
     ("Microsoft.549981C3F5F10", "Cortana", True),
     ("Microsoft.MicrosoftSolitaireCollection", "Solitaire & Casual Games", True),
     ("Microsoft.WindowsFeedbackHub", "Feedback Hub", True),
