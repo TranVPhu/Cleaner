@@ -176,14 +176,17 @@ def kill(groups) -> str:
 
 # ---------------------------------------------------------------- thu gọn bộ nhớ
 
-def trim_working_sets() -> str:
+def trim_working_sets(progress=None) -> str:
     """Yêu cầu mọi tiến trình trả lại phần RAM không dùng tới (EmptyWorkingSet).
 
     Hiệu quả tức thời nhưng tạm thời: ứng dụng sẽ nạp lại khi cần.
     """
     before = memory_info()["avail"]
     done = 0
-    for pid, *_ in _raw_processes():
+    processes_ = _raw_processes()
+    for i, (pid, name, *_) in enumerate(processes_):
+        if progress:
+            progress(i, len(processes_), name)
         h = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION | _PROCESS_SET_QUOTA,
                                   False, pid)
         if not h:

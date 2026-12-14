@@ -4,6 +4,7 @@ Các hàm `set_*` / `wsl_*` / `winsxs_cleanup` chạy lâu và phần lớn cầ
 chúng ném RuntimeError kèm thông báo khi thất bại.
 """
 
+import contextlib
 import ctypes
 import json
 import os
@@ -35,8 +36,29 @@ def _run(args, encoding="oem", env=None, timeout=None):
     return out
 
 
+@contextlib.contextmanager
+def ticking(tick, interval=0.5):
+    """Trong lúc khối lệnh chạy, gọi `tick()` đều đặn ở luồng phụ (để đo tiến độ từ bên ngoài)."""
+    stop = threading.Event()
+
+    def loop():
+        while not stop.wait(interval):
+            try:
+                tick()
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=loop, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
 def _run_percent(args, on_percent, timeout=7200):
-    """Như `_run` nhưng đọc dần đầu ra và gọi `on_percent(0..100)` theo thanh tiến trình của DISM."""
+    """Như `_run` nhưng đọc dần đầu ra và gọi `on_percent(0..100)` (DISM, diskpart)."""
     try:
         p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              creationflags=_NO_WINDOW)
@@ -48,7 +70,7 @@ def _run_percent(args, on_percent, timeout=7200):
     try:
         while chunk := p.stdout.read1(4096):
             data += chunk
-            found = re.findall(rb"(\d{1,3}(?:[.,]\d+)?)%", bytes(data[-200:]))
+            found = re.findall(rb"(\d{1,3}(?:[.,]\d+)?)\s*(?:%|percent)", bytes(data[-200:]))
             if found and on_percent:
                 on_percent(min(float(found[-1].replace(b",", b".")), 100.0))
         p.wait()
@@ -190,34 +212,78 @@ def wsl_distros() -> list:
     return distros
 
 
-def wsl_compact(distro: dict) -> str:
+def _compact_vhd(path, on_percent=None):
+    """Nén một file .vhdx bằng diskpart (cần Admin; WSL phải tắt)."""
+    fd, script = tempfile.mkstemp(suffix=".txt", text=True)
+    with os.fdopen(fd, "w", encoding="oem", errors="replace") as f:
+        f.write(f'select vdisk file="{path}"\n'
+                "attach vdisk readonly\ncompact vdisk\ndetach vdisk\n")
+    try:
+        _run_percent(["diskpart.exe", "/s", script], on_percent, timeout=3600)
+    finally:
+        os.remove(script)
+
+
+def _compact_steps(progress):
+    """(báo một bước, báo % của diskpart) - diskpart chiếm đoạn 20-100%."""
+    def step(percent, text):
+        if progress:
+            progress(percent, 100, text)
+    return step, progress and (lambda pct: step(20 + pct * 0.8, "Đang nén file ổ ảo"))
+
+
+def docker_compact(path: str, progress=None) -> str:
+    """Thu gọn ổ ảo dữ liệu của Docker Desktop (Docker Desktop phải được thoát trước)."""
+    before = os.path.getsize(path)
+    step, on_percent = _compact_steps(progress)
+    step(0, "Đang dọn chỗ trống bên trong")
+    try:
+        _wsl("-d", "docker-desktop", "-u", "root", "--", "sh", "-c",
+             "fstrim -a >/dev/null 2>&1; true", timeout=900)
+    except RuntimeError:
+        pass                            # không bắt buộc
+    step(15, "Đang tắt WSL")
+    _wsl("--shutdown", timeout=120)
+    _compact_vhd(path, on_percent)
+    after = os.path.getsize(path)
+    return (f"Ổ ảo Docker: {format_size(before)} → {format_size(after)} "
+            f"(giảm {format_size(max(before - after, 0))}).\n"
+            "Muốn giảm thêm: mở Docker Desktop, dọn image và build cache ở tab "
+            "\"WSL & Docker\", thoát Docker rồi nén lại.")
+
+
+def wsl_compact(distro: dict, progress=None) -> str:
     """Dọn apt cache + TRIM bên trong distro, tắt WSL rồi thu gọn file .vhdx bằng diskpart."""
     before = distro["size"]
+    step, on_percent = _compact_steps(progress)
+    step(0, "Đang dọn apt cache và TRIM")
     try:
         _wsl("-d", distro["name"], "-u", "root", "--", "sh", "-c",
              "apt-get clean >/dev/null 2>&1; fstrim -a >/dev/null 2>&1; true", timeout=900)
     except RuntimeError:
         pass                            # không bắt buộc
+    step(15, "Đang tắt WSL")
     _wsl("--shutdown", timeout=120)
 
-    fd, script = tempfile.mkstemp(suffix=".txt", text=True)
-    with os.fdopen(fd, "w", encoding="oem", errors="replace") as f:
-        f.write(f'select vdisk file="{distro["vhd"]}"\n'
-                "attach vdisk readonly\ncompact vdisk\ndetach vdisk\n")
-    try:
-        _run(["diskpart.exe", "/s", script], timeout=3600)
-    finally:
-        os.remove(script)
+    _compact_vhd(distro["vhd"], on_percent)
 
     after = os.path.getsize(distro["vhd"])
     return (f"{distro['name']}: {format_size(before)} → {format_size(after)} "
             f"(giảm {format_size(max(before - after, 0))}).")
 
 
-def wsl_move(distro: dict, dest_dir: str) -> str:
+def wsl_move(distro: dict, dest_dir: str, progress=None) -> str:
     target = os.path.join(dest_dir, distro["name"])
+    copy = os.path.join(target, os.path.basename(distro["vhd"]))
+
+    def tick():                         # wsl không báo tiến độ: đo file đang lớn dần ở ổ đích
+        if progress and distro["size"]:
+            progress(min(os.path.getsize(copy), distro["size"] * 0.99), distro["size"],
+                     "Đang chép ổ ảo")
+
     _wsl("--terminate", distro["name"], timeout=120)
-    _wsl("--manage", distro["name"], "--move", target, timeout=7200)
+    with ticking(tick):
+        _wsl("--manage", distro["name"], "--move", target, timeout=7200)
     return f"Đã chuyển {distro['name']} sang {target}."
 
 

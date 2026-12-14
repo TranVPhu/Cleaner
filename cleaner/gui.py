@@ -12,6 +12,8 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import __version__, engine, memory, optimizer, power, system, wsl_clean
 from .categories import CATEGORIES
+from .disk_gui import DiskPanel
+from .progress import Tracker
 
 ACCENT = "#1f6feb"
 # màu trạng thái: đã tối ưu / chưa tối ưu / không áp dụng
@@ -112,6 +114,7 @@ class App(tk.Tk):
         self.progress.pack(fill="x")
         self.status = ttk.Label(bottom, text="Sẵn sàng.", style="Muted.TLabel")
         self.status.pack(anchor="w", pady=(4, 0))
+        self.tracker = Tracker(self, self.progress, self.status)     # thanh % của mọi tác vụ
 
         notebook = ttk.Notebook(self)
         notebook.pack(fill="both", expand=True, padx=8, pady=(8, 0))
@@ -132,8 +135,12 @@ class App(tk.Tk):
         notebook.add(wsl_tab, text="  WSL & Docker  ")
         self.wsl_panel = WslPanel(wsl_tab, self)
         self.wsl_panel.pack(fill="both", expand=True)
+        disk_tab = ttk.Frame(notebook, padding=10)
+        notebook.add(disk_tab, text="  Phân tích ổ đĩa  ")
+        self.disk_panel = DiskPanel(disk_tab, self)
+        self.disk_panel.pack(fill="both", expand=True)
         notebook.bind("<<NotebookTabChanged>>", lambda e: (
-            (self.system_panel.refresh(), self.optimizer_panel.refresh())
+            (self.system_panel.refresh(), self.optimizer_panel.refresh(show=True))
             if notebook.index("current") == 1 else
             self.memory_panel.refresh() if notebook.index("current") == 2 else None))
 
@@ -224,27 +231,21 @@ class App(tk.Tk):
         self.memory_panel.set_busy(busy)
         self.optimizer_panel.set_busy(busy)
         self.wsl_panel.set_busy(busy)
+        self.disk_panel.set_busy(busy)
 
     def run_task(self, label, func, *args, steps=False):
         """Chạy `func(*args)` ở luồng phụ; kết quả (chuỗi) hiện bằng hộp thoại.
-        steps=True: `func` nhận thêm `progress(đã_xong, tổng, mô_tả)` và thanh tiến trình hiện %."""
+        steps=True: `func` nhận thêm `progress(đã_xong, tổng, mô_tả)` và báo % thật.
+        steps=False: chỉ dùng khi Windows không báo tiến độ - % được ước lượng theo thời gian."""
         if self.busy:
             return
         self._set_busy(True)
-        if steps:
-            self.progress.configure(mode="determinate", value=0)
-        else:
-            self.progress.configure(mode="indeterminate")
-            self.progress.start(15)
-        self.status.configure(text=label + ("… 0%" if steps else "…"))
+        token = self.tracker.start(label, estimated=not steps)
         drive = system.SYSTEM_DRIVE + "\\"
         free_before = shutil.disk_usage(drive).free
 
         def report(done, total, text=""):
-            frac = done / total if total else 1.0
-            self.queue.put(("progress", frac,
-                            f"{label}: {text} ({int(frac * 100)}%)" if text
-                            else f"{label}… {int(frac * 100)}%"))
+            self.queue.put(("progress", done / total if total else 1.0, text))
 
         def work():
             try:
@@ -252,25 +253,23 @@ class App(tk.Tk):
             except Exception as e:      # báo mọi lỗi lên giao diện
                 ok, msg = False, str(e)
             freed = shutil.disk_usage(drive).free - free_before
-            self.queue.put(("task_done", ok, label, msg, freed))
+            self.queue.put(("task_done", token, ok, label, msg, freed))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _on_task_done(self, ok, label, msg, freed):
-        self.progress.stop()
-        self.progress.configure(mode="determinate", value=1.0 if ok else 0)    # 100% khi xong
+    def _on_task_done(self, token, ok, label, msg, freed):
+        self.tracker.finish(token, ok)          # 100% khi xong
         self._set_busy(False)
         self.system_panel.refresh()
         self.memory_panel.refresh()
         self.optimizer_panel.refresh()
         self.wsl_panel.refresh()
+        self.disk_panel.refresh()
         if ok:
             if freed > 50 * 2**20:
                 msg += f"\n\nỔ {system.SYSTEM_DRIVE} vừa trống thêm {engine.format_size(freed)}."
-            self.status.configure(text=f"{label}: xong.")
             messagebox.showinfo(label, msg)
         else:
-            self.status.configure(text=f"{label}: lỗi.")
             messagebox.showerror(label, msg[-2000:])
 
     def _open_folder(self, _event):
@@ -296,11 +295,12 @@ class App(tk.Tk):
         self.results.clear()
         self.total_label.configure(text="…")
         self._set_busy(True)
+        self.clean_token = self.tracker.start("Phân tích")
         threading.Thread(target=self._scan_worker, args=(cats,), daemon=True).start()
 
     def _scan_worker(self, cats):
         for i, cat in enumerate(cats):
-            self.queue.put(("progress", i / len(cats), f"Đang phân tích: {cat.name}"))
+            self.queue.put(("progress", i / len(cats), cat.name))
             self.queue.put(("scanned", engine.scan(cat)))
         self.queue.put(("scan_done", None))
 
@@ -323,13 +323,14 @@ class App(tk.Tk):
             return
 
         self._set_busy(True)
+        self.clean_token = self.tracker.start("Dọn dẹp")
         threading.Thread(target=self._clean_worker, args=(cats,), daemon=True).start()
 
     def _clean_worker(self, cats):
         total = engine.CleanResult()
         n = len(cats)
         for i, cat in enumerate(cats):
-            self.queue.put(("progress", i / n, f"Đang dọn: {cat.name}"))
+            self.queue.put(("progress", i / n, cat.name))
             res = engine.scan(cat)      # quét lại để có danh sách mới nhất
             out = engine.clean(
                 res, lambda p, i=i: self.queue.put(("progress", (i + p) / n, None)))
@@ -350,15 +351,18 @@ class App(tk.Tk):
         self.after(100, self._poll)
 
     def _on_progress(self, value, text):
-        self.progress["value"] = value
-        if text:
-            self.status.configure(text=text)
+        self.tracker.update(value, text)
+
+    def _on_disk(self, kind, payload, done):
+        self.disk_panel.on_message(kind, payload, done)
 
     def _on_wsl_scan(self, result):
         self.wsl_panel.show_scan(result)
 
-    def _on_optimizer_status(self, info):
+    def _on_optimizer_status(self, info, token):
         self.optimizer_panel.show_status(info)
+        if token:
+            self.tracker.finish(token, info is not None, "Sẵn sàng.")
 
     def _on_scanned(self, res):
         self.results[res.category.id] = res
@@ -376,10 +380,9 @@ class App(tk.Tk):
     def _on_scan_done(self, _):
         total = sum(r.size for r in self.results.values())
         count = sum(r.count for r in self.results.values())
-        self.progress["value"] = 1.0
         self.total_label.configure(text=engine.format_size(total))
         self.summary_label.configure(text=f"có thể giải phóng ({count:,} file)")
-        self.status.configure(text="Phân tích hoàn tất.")
+        self.tracker.finish(self.clean_token, True, "Phân tích hoàn tất.")
         self._set_busy(False)
 
     def _on_cleaned(self, payload):
@@ -390,12 +393,11 @@ class App(tk.Tk):
         self.results.pop(cat.id, None)
 
     def _on_clean_done(self, total):
-        self.progress["value"] = 1.0
         self.total_label.configure(text=engine.format_size(total.freed))
         self.summary_label.configure(text=f"đã giải phóng ({total.deleted:,} file)")
-        self.status.configure(text="Dọn dẹp hoàn tất."
-                              + (f" {total.failed:,} file đang được sử dụng nên bị bỏ qua."
-                                 if total.failed else ""))
+        self.tracker.finish(self.clean_token, True, "Dọn dẹp hoàn tất."
+                            + (f" {total.failed:,} file đang được sử dụng nên bị bỏ qua."
+                               if total.failed else ""))
         self._set_busy(False)
 
     # ------------------------------------------------------------ quyền admin
@@ -531,7 +533,7 @@ class SystemPanel(ttk.Frame):
                       foreground="#b35900").pack(side="left")
         self.head = head
         ttk.Button(head, text="Làm mới",
-                   command=lambda: (self.refresh(), app.optimizer_panel.refresh())
+                   command=lambda: (self.refresh(), app.optimizer_panel.refresh(show=True))
                    ).pack(side="right", padx=(6, 0))
 
         # Cuộn được: màn hình nhỏ / tỉ lệ phóng to cao vẫn thấy đủ các mục
@@ -843,7 +845,7 @@ class SystemPanel(ttk.Frame):
                 "Thu gọn WSL", f"Thu gọn ổ ảo của {d['name']} ({engine.format_size(d['size'])})?\n\n"
                 "WSL sẽ bị tắt: mọi cửa sổ Linux và Docker Desktop sẽ dừng. "
                 "Có thể mất vài phút."):
-            self.app.run_task("Thu gọn WSL", system.wsl_compact, d)
+            self.app.run_task("Thu gọn WSL", system.wsl_compact, d, steps=True)
 
     def _wsl_move(self):
         d = self._selected_distro()
@@ -868,7 +870,7 @@ class SystemPanel(ttk.Frame):
                 "Chuyển WSL", f"Chuyển {d['name']} ({engine.format_size(d['size'])}) tới:\n{target}\n\n"
                 "Distro sẽ bị tắt trong lúc chuyển. Dữ liệu bên trong được giữ nguyên. "
                 "Có thể mất 5-20 phút."):
-            self.app.run_task("Chuyển WSL", system.wsl_move, d, dest)
+            self.app.run_task("Chuyển WSL", system.wsl_move, d, dest, steps=True)
 
 
 class MemoryPanel(ttk.Frame):
@@ -1032,7 +1034,7 @@ class MemoryPanel(ttk.Frame):
 
     # ------------------------------------------------------------ hành động
     def _trim(self):
-        self.app.run_task("Giải phóng RAM", memory.trim_working_sets)
+        self.app.run_task("Giải phóng RAM", memory.trim_working_sets, steps=True)
 
     def _purge(self):
         self.app.run_task("Xoá bộ nhớ chờ", memory.purge_standby)
@@ -1169,17 +1171,22 @@ class OptimizerPanel(ttk.Frame):
         return [k for k, v in self._vars(group).items() if v.get()]
 
     # ------------------------------------------------------------ trạng thái hiện tại
-    def refresh(self):
+    def refresh(self, show=False):
+        """show=True (mở tab / bấm "Làm mới"): hiện thanh %. Đọc lại sau một tác vụ thì làm ngầm,
+        để không ghi đè kết quả "xong 100%" của tác vụ đó."""
         if self.loading:
             return
         self.loading = True
+        token = None
+        if show and not self.app.busy and not self.app.tracker.active:  # không giành thanh của việc khác
+            token = self.app.tracker.start("Đọc trạng thái Windows 11", estimated=True)
 
         def work():
             try:
                 info = optimizer.status()
             except Exception:
                 info = None
-            self.app.queue.put(("optimizer_status", info))
+            self.app.queue.put(("optimizer_status", info, token))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1375,10 +1382,11 @@ class WslPanel(ttk.Frame):
 
     def scan(self):
         distro = self.distro.get()
-        if self.scanning or not distro:
+        if self.scanning or self.app.busy or not distro:
             return
         self.scanning = True
-        self.set_busy(True)
+        self.app._set_busy(True)
+        self.token = self.app.tracker.start("Phân tích WSL", estimated=True)
         self.total_label.configure(text=f"Đang phân tích {distro}… (có thể khởi động WSL)")
 
         def work():
@@ -1392,7 +1400,8 @@ class WslPanel(ttk.Frame):
 
     def show_scan(self, result):
         self.scanning = False
-        self.set_busy(self.app.busy)
+        self.app.tracker.finish(self.token, not isinstance(result, Exception))
+        self.app._set_busy(False)
         self.tree.delete(*self.tree.get_children())
         self.items, self.checked = {}, set()
         if isinstance(result, Exception):
@@ -1440,7 +1449,7 @@ class WslPanel(ttk.Frame):
                 "WSL sẽ bị TẮT: mọi container Docker và cửa sổ Linux đang chạy sẽ dừng "
                 "(khởi động lại sau đó). Có thể mất vài phút.", icon="warning"):
             self.rescan = True
-            self.app.run_task("Thu gọn ổ ảo WSL", system.wsl_compact, d)
+            self.app.run_task("Thu gọn ổ ảo WSL", system.wsl_compact, d, steps=True)
 
 
 def run():
